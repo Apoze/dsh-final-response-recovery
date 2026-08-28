@@ -1,0 +1,5 @@
+- insert:
+    - id: final-response-recovery
+      name: dsh-final-response-recovery
+      config:
+        routes: []
