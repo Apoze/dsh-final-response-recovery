@@ -126,7 +126,7 @@ function isTextualToolCall(agent: Agent, turn: number): boolean {
   const value = block.text.trim();
   return value.startsWith("<tool_call>")
     && value.endsWith("</tool_call>")
-    && value.includes("<|im_start|>function=")
+    && (value.includes("<function=") || value.includes("<|im_start|>function="))
     && value.includes("<parameter=")
     && value.includes("</parameter>")
     && value.includes("</function>")

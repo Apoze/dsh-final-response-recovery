@@ -22,7 +22,8 @@ import { Config, apply, inject, name, type RouteConfig } from "../src/index.ts";
 const ROUTE = { provider: "mock", model: "model" };
 const PROMPT = "Return only the concise final answer to the user's request. Do not include reasoning and do not call tools.";
 const TOOL_CALL_PROMPT = "Your previous tool call was returned as text and did not run. If the tool is still needed, call it through the native tool interface; otherwise return the final answer. Do not repeat tool-call markup as text.";
-const TEXTUAL_TOOL_CALL = "<tool_call> <|im_start|>function=echo> <parameter=text>hello</parameter> </function> </tool_call>";
+const LEGACY_TEXTUAL_TOOL_CALL = "<tool_call> <|im_start|>function=echo> <parameter=text>hello</parameter> </function> </tool_call>";
+const MALFORMED_QWEN_TOOL_CALL = "<tool_call>\n<function=echo>\n</tool_call>parameter>\n<parameter=text>hello</parameter>\n</function>\n</tool_call>";
 
 type ScriptEntry = StreamChunk[] | ((options: GenerateOptions) => StreamChunk[]) | "hang";
 
@@ -238,9 +239,9 @@ test("also recovers a stop response containing reasoning only", async () => {
   }
 });
 
-test("recovers a textual tool call through native tools once", async () => {
+test("recovers a malformed Qwen tool call through native tools once", async () => {
   const adapter = new ScriptAdapter([
-    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
+    reasoningAndTextResponse(MALFORMED_QWEN_TOOL_CALL),
     toolCallResponse(),
     textResponse("Tool path complete"),
   ]);
@@ -275,8 +276,8 @@ test("recovers a textual tool call through native tools once", async () => {
 
 test("does not loop when a textual tool call repeats", async () => {
   const adapter = new ScriptAdapter([
-    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
-    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
+    reasoningAndTextResponse(LEGACY_TEXTUAL_TOOL_CALL),
+    reasoningAndTextResponse(LEGACY_TEXTUAL_TOOL_CALL),
   ]);
   const { ctx, agent } = await harness(adapter);
   try {
