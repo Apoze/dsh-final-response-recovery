@@ -1,7 +1,7 @@
 {
   "name": "dsh-final-response-recovery",
-  "version": "0.1.0",
-  "description": "Opt-in recovery for DeepSeek Harness responses that contain reasoning but no final text",
+  "version": "0.1.1",
+  "description": "Opt-in recovery for missing final answers and textual tool calls in DeepSeek Harness",
   "license": "MIT",
   "repository": "github:Apoze/dsh-final-response-recovery",
   "homepage": "https://github.com/Apoze/dsh-final-response-recovery#readme",

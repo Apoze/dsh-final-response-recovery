@@ -13,6 +13,8 @@ export const inject = ["agents", "llm", "tools"];
 
 const RECOVERY_PROMPT = "Return only the concise final answer to the user's request. Do not include reasoning and do not call tools.";
 const RECOVERY_SUMMARY = "Recovering a missing final answer";
+const TOOL_CALL_RECOVERY_PROMPT = "Your previous tool call was returned as text and did not run. If the tool is still needed, call it through the native tool interface; otherwise return the final answer. Do not repeat tool-call markup as text.";
+const TOOL_CALL_RECOVERY_SUMMARY = "Recovering a textual tool call";
 const INCOMPLETE_RESPONSE = "final-response-recovery:incomplete-response";
 const EXTRA_REQUEST = "final-response-recovery:extra-request";
 const TOOLS_PRESENT = "final-response-recovery:tools-present";
@@ -37,14 +39,16 @@ export const Config: z<Config> = z.object({
   routes: z.array(routeSchema).default([]),
 });
 
+type RecoveryKind = "final" | "tool-call";
 type RecoveryMessage = ReturnType<typeof recoveryMessage>;
 
 interface RecoveryState {
+  kind: RecoveryKind;
   route: RouteConfig;
   message: RecoveryMessage;
   phase: "queued" | "active";
   turn?: number;
-  requestStarted: boolean;
+  requestCount: number;
   effortResolved: boolean;
   effort?: ReasoningEffortId;
   liftTools?: () => void;
@@ -54,25 +58,31 @@ function routeKey(provider: string, model: string): string {
   return `${provider}\0${model}`;
 }
 
-function recoveryMessage(): ReturnType<typeof createUserMessage> {
+function recoveryMessage(kind: RecoveryKind): ReturnType<typeof createUserMessage> {
   return createUserMessage({
-    content: [{ type: "text", text: RECOVERY_PROMPT }],
+    content: [{ type: "text", text: kind === "final" ? RECOVERY_PROMPT : TOOL_CALL_RECOVERY_PROMPT }],
     source: {
       kind: "plugin",
       plugin: name,
       form: "notice",
-      summary: RECOVERY_SUMMARY,
+      summary: kind === "final" ? RECOVERY_SUMMARY : TOOL_CALL_RECOVERY_SUMMARY,
     },
   });
 }
 
+function recoveryKind(message: RecoveryMessage): RecoveryKind | undefined {
+  if (message.source.kind !== "plugin"
+    || message.source.plugin !== name
+    || message.source.form !== "notice"
+    || message.content.length !== 1
+    || message.content[0]?.type !== "text") return undefined;
+  if (message.content[0].text === RECOVERY_PROMPT) return "final";
+  if (message.content[0].text === TOOL_CALL_RECOVERY_PROMPT) return "tool-call";
+  return undefined;
+}
+
 function isRecoveryMessage(message: RecoveryMessage): boolean {
-  return message.source.kind === "plugin"
-    && message.source.plugin === name
-    && message.source.form === "notice"
-    && message.content.length === 1
-    && message.content[0]?.type === "text"
-    && message.content[0].text === RECOVERY_PROMPT;
+  return recoveryKind(message) !== undefined;
 }
 
 function responseFor(agent: Agent, turn: number) {
@@ -83,6 +93,18 @@ function responseFor(agent: Agent, turn: number) {
   );
 }
 
+function finishReasonFor(agent: Agent, turn: number, step: number) {
+  const finish = agent.session.events.findLast(event =>
+    event.type === "assistant/chunk"
+    && event.data.turn === turn
+    && event.data.step === step
+    && event.data.chunk.type === "finish",
+  );
+  return finish?.type === "assistant/chunk" && finish.data.chunk.type === "finish"
+    ? finish.data.chunk.reason.kind
+    : undefined;
+}
+
 function isReasoningOnly(agent: Agent, turn: number): boolean {
   const response = responseFor(agent, turn);
   if (response?.type !== "assistant/message") return false;
@@ -90,30 +112,32 @@ function isReasoningOnly(agent: Agent, turn: number): boolean {
   if (!content.some(block => block.type === "reasoning" && block.text.trim() !== "")) return false;
   if (content.some(block => block.type === "text" && block.text.trim() !== "")) return false;
   if (content.some(block => block.type !== "text" && block.type !== "reasoning")) return false;
-  const finish = agent.session.events.findLast(event =>
-    event.type === "assistant/chunk"
-    && event.data.turn === turn
-    && event.data.step === response.data.step
-    && event.data.chunk.type === "finish",
-  );
-  return finish?.type === "assistant/chunk"
-    && finish.data.chunk.type === "finish"
-    && (finish.data.chunk.reason.kind === "stop" || finish.data.chunk.reason.kind === "max-tokens");
+  const reason = finishReasonFor(agent, turn, response.data.step);
+  return reason === "stop" || reason === "max-tokens";
+}
+
+function isTextualToolCall(agent: Agent, turn: number): boolean {
+  const response = responseFor(agent, turn);
+  if (response?.type !== "assistant/message") return false;
+  const text = response.data.message.content.filter(block => block.type === "text" && block.text.trim() !== "");
+  if (text.length !== 1 || response.data.message.content.some(block => block.type !== "text" && block.type !== "reasoning")) return false;
+  const block = text[0];
+  if (block?.type !== "text") return false;
+  const value = block.text.trim();
+  return value.startsWith("<tool_call>")
+    && value.endsWith("</tool_call>")
+    && value.includes("<|im_start|>function=")
+    && value.includes("<parameter=")
+    && value.includes("</parameter>")
+    && value.includes("</function>")
+    && finishReasonFor(agent, turn, response.data.step) === "stop";
 }
 
 function hasCompletedFinalText(agent: Agent, turn: number): boolean {
   const response = responseFor(agent, turn);
   if (response?.type !== "assistant/message"
     || !response.data.message.content.some(block => block.type === "text" && block.text.trim() !== "")) return false;
-  const finish = agent.session.events.findLast(event =>
-    event.type === "assistant/chunk"
-    && event.data.turn === turn
-    && event.data.step === response.data.step
-    && event.data.chunk.type === "finish",
-  );
-  return finish?.type === "assistant/chunk"
-    && finish.data.chunk.type === "finish"
-    && finish.data.chunk.reason.kind === "stop";
+  return finishReasonFor(agent, turn, response.data.step) === "stop";
 }
 
 function suppressTools(agent: Agent): () => void {
@@ -187,7 +211,8 @@ export function apply(ctx: Context, config: Config): void {
     const [message, ...duplicates] = pending;
     for (const duplicate of duplicates) agent.inbox.remove(duplicate.id);
     if (message !== undefined) {
-      states.set(agent, { route, message, phase: "queued", requestStarted: false, effortResolved: false });
+      const kind = recoveryKind(message);
+      if (kind !== undefined) states.set(agent, { kind, route, message, phase: "queued", requestCount: 0, effortResolved: false });
     }
   };
 
@@ -199,6 +224,7 @@ export function apply(ctx: Context, config: Config): void {
     if (state === undefined || state.message.id !== message.id) return;
     state.phase = "active";
     state.turn = turn;
+    if (state.kind !== "final") return;
     try {
       state.liftTools = suppressTools(agent);
     } catch (error) {
@@ -210,14 +236,16 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on("agent/request", async ({ agent, turn, signal }, next): Promise<LlmCallConfig> => {
     const pending = states.get(agent);
-    if (pending?.phase === "active" && pending.turn === turn && pending.requestStarted) {
+    if (pending?.phase === "active"
+      && pending.turn === turn
+      && pending.requestCount >= (pending.kind === "final" ? 1 : 2)) {
       agent.cancel({ kind: "hook", reason: EXTRA_REQUEST });
-      throw new Error("final response recovery attempted more than one model request");
+      throw new Error("final response recovery exceeded its model request limit");
     }
     const resolved = await next();
     const state = states.get(agent);
     if (state === undefined || state.phase !== "active" || state.turn !== turn) return resolved;
-    state.requestStarted = true;
+    state.requestCount += 1;
     if (resolved.provider !== state.route.provider || resolved.model !== state.route.model) {
       throw new Error("model route changed before final response recovery");
     }
@@ -237,7 +265,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on("llm/stream", (options, next) => {
     const state = [...states.entries()].find(([agent, candidate]) =>
-      candidate.phase === "active" && agent.session.id === options.sessionId,
+      candidate.kind === "final" && candidate.phase === "active" && agent.session.id === options.sessionId,
     );
     if (state !== undefined && (options.tools?.length ?? 0) !== 0) {
       state[0].cancel({ kind: "hook", reason: TOOLS_PRESENT }, { keepInbox: true });
@@ -250,12 +278,16 @@ export function apply(ctx: Context, config: Config): void {
     const state = states.get(agent);
     if (state?.phase === "active") {
       if (state.turn !== turn) return;
-      if (!hasCompletedFinalText(agent, turn)) {
+      if (isTextualToolCall(agent, turn) || !hasCompletedFinalText(agent, turn)) {
         agent.cancel({ kind: "hook", reason: INCOMPLETE_RESPONSE }, { keepInbox: true });
       }
       return;
     }
-    if (state !== undefined || !isReasoningOnly(agent, turn)) return;
+    if (state !== undefined) return;
+    const kind: RecoveryKind | undefined = isReasoningOnly(agent, turn)
+      ? "final"
+      : isTextualToolCall(agent, turn) ? "tool-call" : undefined;
+    if (kind === undefined) return;
     if (agent.inbox.nextTurn.length !== 0) {
       ctx.logger.warn("final-response-recovery: skipped because another follow-up is already queued");
       return;
@@ -268,9 +300,11 @@ export function apply(ctx: Context, config: Config): void {
     let lift: (() => void) | undefined;
     let effort: ReasoningEffortId | undefined;
     try {
-      lift = suppressTools(agent);
-      lift();
-      lift = undefined;
+      if (kind === "final") {
+        lift = suppressTools(agent);
+        lift();
+        lift = undefined;
+      }
       effort = await configuredEffort(ctx, route, signal);
       signal.throwIfAborted();
     } catch (error) {
@@ -279,12 +313,13 @@ export function apply(ctx: Context, config: Config): void {
       return;
     }
 
-    const message = recoveryMessage();
+    const message = recoveryMessage(kind);
     const recovery: RecoveryState = {
+      kind,
       route,
       message,
       phase: "queued",
-      requestStarted: false,
+      requestCount: 0,
       effortResolved: true,
       ...(effort === undefined ? {} : { effort }),
     };

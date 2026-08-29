@@ -1,6 +1,6 @@
 # Final Response Recovery for DeepSeek Harness
 
-Unofficial community plugin that makes one opt-in recovery attempt when a model returns reasoning but no visible final answer.
+Unofficial community plugin that makes one opt-in recovery attempt when a model returns reasoning without a visible final answer or renders a complete tool call as text.
 
 The original turn stays unchanged. A successful recovery is recorded as a new `completed` turn, so an original `max-tokens` result remains historical rather than becoming the current outcome.
 
@@ -35,11 +35,11 @@ An empty `routes` list is the safe default and performs no recovery.
 ## Contract
 
 - Matches only exact configured provider/model routes.
-- Requires non-empty reasoning, no final text, no tool call, and a `stop` or `max-tokens` finish.
+- Detects either non-empty reasoning without final text, or a complete `<tool_call>…</tool_call>` envelope returned as the whole visible answer.
 - Queues one durable plugin `notice` in a new turn.
-- Removes model tools for that turn and fails closed if any remain.
+- Removes model tools for missing-final recovery; textual-tool-call recovery keeps native tools and never executes the original text.
 - Uses only an adapter-advertised `ReasoningEffortId` when configured.
-- Never retries transport failures and never makes a third model call.
+- Never retries transport failures, repeats a recovery, or permits an unbounded recovery tool loop.
 - Cleans queued and active work during unload.
 
 Tested against the published `0.1.1-rc.2` packages and the official `dsh-v0.1.2-alpha.1` source revision.

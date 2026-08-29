@@ -21,6 +21,8 @@ import { Config, apply, inject, name, type RouteConfig } from "../src/index.ts";
 
 const ROUTE = { provider: "mock", model: "model" };
 const PROMPT = "Return only the concise final answer to the user's request. Do not include reasoning and do not call tools.";
+const TOOL_CALL_PROMPT = "Your previous tool call was returned as text and did not run. If the tool is still needed, call it through the native tool interface; otherwise return the final answer. Do not repeat tool-call markup as text.";
+const TEXTUAL_TOOL_CALL = "<tool_call> <|im_start|>function=echo> <parameter=text>hello</parameter> </function> </tool_call>";
 
 type ScriptEntry = StreamChunk[] | ((options: GenerateOptions) => StreamChunk[]) | "hang";
 
@@ -100,12 +102,12 @@ function toolCallResponse(): StreamChunk[] {
   ];
 }
 
-function reasoningAndTextResponse(): StreamChunk[] {
+function reasoningAndTextResponse(text = "Visible answer"): StreamChunk[] {
   return [
     ...reasoningResponse("stop").slice(0, -2),
     { type: "block-start", index: 1, blockType: "text" },
-    { type: "text-delta", index: 1, text: "Visible answer" },
-    { type: "block-end", index: 1, block: { type: "text", text: "Visible answer" } },
+    { type: "text-delta", index: 1, text },
+    { type: "block-end", index: 1, block: { type: "text", text } },
     { type: "usage", usage: { inputTokens: 5, outputTokens: 4 } },
     { type: "finish", reason: { kind: "stop" } },
   ];
@@ -236,6 +238,56 @@ test("also recovers a stop response containing reasoning only", async () => {
   }
 });
 
+test("recovers a textual tool call through native tools once", async () => {
+  const adapter = new ScriptAdapter([
+    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
+    toolCallResponse(),
+    textResponse("Tool path complete"),
+  ]);
+  const { ctx, agent } = await harness(adapter);
+  let toolRuns = 0;
+  ctx.tools.register(defineContentToolFixture({
+    name: "echo",
+    description: "echo",
+    parameters: {},
+    execute: async () => {
+      toolRuns += 1;
+      return [{ type: "text", text: "echoed" }];
+    },
+  }));
+  try {
+    await send(ctx, agent);
+    assert.equal(adapter.requests.length, 3);
+    assert.equal(adapter.requests[1]?.tools?.some(tool => tool.name === "echo"), true);
+    assert.equal(adapter.requests[2]?.tools?.some(tool => tool.name === "echo"), true);
+    assert.equal(toolRuns, 1);
+    assert.deepEqual(endKinds(agent), ["completed", "completed"]);
+    const notice = agent.session.events.find(event => event.type === "user/message"
+      && event.data.source.kind === "plugin"
+      && event.data.source.plugin === name);
+    assert.equal(notice?.type === "user/message" && notice.data.content[0]?.type === "text"
+      ? notice.data.content[0].text
+      : undefined, TOOL_CALL_PROMPT);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+test("does not loop when a textual tool call repeats", async () => {
+  const adapter = new ScriptAdapter([
+    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
+    reasoningAndTextResponse(TEXTUAL_TOOL_CALL),
+  ]);
+  const { ctx, agent } = await harness(adapter);
+  try {
+    await send(ctx, agent);
+    assert.equal(adapter.requests.length, 2);
+    assert.deepEqual(endKinds(agent), ["completed", "aborted"]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
 test("rejects a max-tokens recovery even when it contains text", async () => {
   const adapter = new ScriptAdapter([reasoningResponse(), textResponse("Truncated answer", "max-tokens")]);
   const { ctx, agent } = await harness(adapter);
@@ -293,7 +345,11 @@ test("keeps tools suppressed and rejects a later hook's extra recovery step", as
 });
 
 test("does not recover responses that already contain final text", async () => {
-  for (const response of [textResponse(), reasoningAndTextResponse()]) {
+  for (const response of [
+    textResponse(),
+    reasoningAndTextResponse(),
+    reasoningAndTextResponse("Example: <tool_call>not an actual call</tool_call>"),
+  ]) {
     const adapter = new ScriptAdapter([response]);
     const { ctx, agent } = await harness(adapter);
     try {
