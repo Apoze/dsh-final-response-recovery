@@ -20,7 +20,7 @@ import ToolRuntime, { defineContentToolFixture } from "@deepseek-ai/dsh-tools";
 import { Config, apply, inject, name, type RouteConfig } from "../src/index.ts";
 
 const ROUTE = { provider: "mock", model: "model" };
-const PROMPT = "Return only the concise final answer to the user's request. Do not include reasoning and do not call tools.";
+const PROMPT = "Using only the existing conversation context and tool results, return the concise final answer to the user's request. Do not redo the task, include reasoning, call tools, or invent missing information. If required information is unavailable, say so clearly.";
 const TOOL_CALL_PROMPT = "Your previous tool call was returned as text and did not run. If the tool is still needed, call it through the native tool interface; otherwise return the final answer. Do not repeat tool-call markup as text.";
 const LEGACY_TEXTUAL_TOOL_CALL = "<tool_call> <|im_start|>function=echo> <parameter=text>hello</parameter> </function> </tool_call>";
 const MALFORMED_QWEN_TOOL_CALL = "<tool_call>\n<function=echo>\n</tool_call>parameter>\n<parameter=text>hello</parameter>\n</function>\n</tool_call>";
@@ -200,6 +200,7 @@ test("recovers max-tokens into one tool-free completed turn", async () => {
     assert.deepEqual(adapter.requests[1]?.tools ?? [], []);
     assert.equal(adapter.requests[1]?.reasoningEffort, effort);
     assert.equal(toolRuns, 0);
+    assert.equal(agent.ctx.tools.schemas(agent).length, 1);
     assert.deepEqual(endKinds(agent), ["max-tokens", "completed"]);
     assert.equal(agent.session.events.findLast(event => event.type === "turn/end")?.data.reason.kind, "completed");
     assert.equal(agent.session.events.filter(event => event.type === "assistant/message"
@@ -239,9 +240,44 @@ test("also recovers a stop response containing reasoning only", async () => {
   }
 });
 
+test("recovers again after a queued turn bypasses idle", async () => {
+  let agent: Agent | undefined;
+  const adapter = new ScriptAdapter([
+    reasoningResponse("stop"),
+    () => {
+      agent?.followup(createUserMessage({ content: [{ type: "text", text: "queued intent" }], source: { kind: "user" } }));
+      return textResponse("First recovery");
+    },
+    reasoningResponse("stop"),
+    textResponse("Second recovery"),
+  ]);
+  const result = await harness(adapter);
+  agent = result.agent;
+  result.ctx.tools.register(defineContentToolFixture({
+    name: "echo",
+    description: "test tool",
+    parameters: {},
+    execute: async () => [{ type: "text", text: "unused" }],
+  }));
+  try {
+    await send(result.ctx, agent);
+    assert.equal(adapter.requests.length, 4);
+    assert.deepEqual(adapter.requests.map(request => request.tools?.map(tool => tool.name) ?? []), [
+      ["echo"],
+      [],
+      ["echo"],
+      [],
+    ]);
+    assert.equal(agent.session.events.filter(event => event.type === "user/message"
+      && event.data.source.kind === "plugin").length, 2);
+  } finally {
+    await result.ctx.fiber.dispose();
+  }
+});
+
 test("recovers a malformed Qwen tool call through native tools once", async () => {
   const adapter = new ScriptAdapter([
-    reasoningAndTextResponse(MALFORMED_QWEN_TOOL_CALL),
+    reasoningAndTextResponse(`Progress update before the call.\n\n${MALFORMED_QWEN_TOOL_CALL}`),
     toolCallResponse(),
     textResponse("Tool path complete"),
   ]);
@@ -350,6 +386,8 @@ test("does not recover responses that already contain final text", async () => {
     textResponse(),
     reasoningAndTextResponse(),
     reasoningAndTextResponse("Example: <tool_call>not an actual call</tool_call>"),
+    textResponse(`Example: ${LEGACY_TEXTUAL_TOOL_CALL}`),
+    textResponse("<tool_call>not an actual call</tool_call>"),
   ]) {
     const adapter = new ScriptAdapter([response]);
     const { ctx, agent } = await harness(adapter);
@@ -419,8 +457,8 @@ test("skips recovery when the configured effort is not advertised", async () => 
   }
 });
 
-test("skips recovery when an agent-scoped tool cannot be hidden", async () => {
-  const adapter = new ScriptAdapter([reasoningResponse()]);
+test("hides an agent-scoped tool during recovery and restores it afterward", async () => {
+  const adapter = new ScriptAdapter([reasoningResponse(), textResponse()]);
   const { ctx, agent } = await harness(adapter);
   agent.ctx.tools.register(defineContentToolFixture({
     name: "scoped",
@@ -430,8 +468,39 @@ test("skips recovery when an agent-scoped tool cannot be hidden", async () => {
   }));
   try {
     await send(ctx, agent);
-    assert.equal(adapter.requests.length, 1);
-    assert.deepEqual(endKinds(agent), ["max-tokens"]);
+    assert.equal(adapter.requests.length, 2);
+    assert.deepEqual(adapter.requests.map(request => request.tools?.map(tool => tool.name) ?? []), [["scoped"], []]);
+    assert.equal(agent.ctx.tools.schemas(agent).length, 1);
+    assert.deepEqual(endKinds(agent), ["max-tokens", "completed"]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+test("blocks an hallucinated agent-scoped tool during recovery", async () => {
+  const adapter = new ScriptAdapter([reasoningResponse(), toolCallResponse()]);
+  const { ctx, agent } = await harness(adapter);
+  let toolRuns = 0;
+  agent.ctx.tools.register(defineContentToolFixture({
+    name: "echo",
+    description: "agent-scoped tool",
+    parameters: {},
+    execute: async () => {
+      toolRuns += 1;
+      return [{ type: "text", text: "unexpected" }];
+    },
+  }));
+  try {
+    await send(ctx, agent);
+    assert.equal(adapter.requests.length, 2);
+    assert.deepEqual(adapter.requests[1]?.tools ?? [], []);
+    assert.equal(toolRuns, 0);
+    assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
+    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
+      kind: "aborted",
+      reason: { kind: "hook", reason: "final-response-recovery:tools-present" },
+    });
   } finally {
     await ctx.fiber.dispose();
   }
@@ -589,6 +658,36 @@ test("removes a restored attempt when its route is no longer enabled", async () 
   }
 });
 
+test("removes a restored attempt when no request route exists yet", async () => {
+  const adapter = new ScriptAdapter([]);
+  const { ctx, agent } = await coreHarness(adapter);
+  agent.inbox.append("next-turn", recoveryNotice());
+  const recovery = await ctx.plugin({ name, inject, Config, apply }, { routes: [ROUTE] });
+  try {
+    assert.equal(agent.inbox.nextTurn.length, 0);
+  } finally {
+    await recovery.dispose();
+    await ctx.fiber.dispose();
+  }
+});
+
+test("ignores an unrecognized plugin notice during restore", async () => {
+  const adapter = new ScriptAdapter([]);
+  const { ctx, agent } = await coreHarness(adapter);
+  const notice = createUserMessage({
+    content: [{ type: "text", text: "unrecognized recovery notice" }],
+    source: { kind: "plugin", plugin: name, form: "notice", summary: "unknown" },
+  });
+  agent.inbox.append("next-turn", notice);
+  const recovery = await ctx.plugin({ name, inject, Config, apply }, { routes: [ROUTE] });
+  try {
+    assert.equal(agent.inbox.nextTurn.some(message => message.id === notice.id), true);
+  } finally {
+    await recovery.dispose();
+    await ctx.fiber.dispose();
+  }
+});
+
 test("teardown removes a recovery that is still queued", async () => {
   const adapter = new ScriptAdapter([textResponse("initial")]);
   const { ctx, agent } = await coreHarness(adapter);
@@ -601,8 +700,8 @@ test("teardown removes a recovery that is still queued", async () => {
   await ctx.fiber.dispose();
 });
 
-test("fails closed if a scoped tool appears after admission", async () => {
-  const adapter = new ScriptAdapter([reasoningResponse()]);
+test("also hides a scoped tool registered after recovery admission", async () => {
+  const adapter = new ScriptAdapter([reasoningResponse(), textResponse()]);
   const { ctx, agent } = await harness(adapter);
   let installed = false;
   ctx.on("agent/inbox/claimed", ({ agent: subject, message }) => {
@@ -617,8 +716,40 @@ test("fails closed if a scoped tool appears after admission", async () => {
   });
   try {
     await send(ctx, agent);
+    assert.equal(adapter.requests.length, 2);
+    assert.deepEqual(adapter.requests[1]?.tools ?? [], []);
+    assert.equal(agent.ctx.tools.schemas(agent).length, 1);
+    assert.deepEqual(endKinds(agent), ["max-tokens", "completed"]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
+});
+
+test("fails closed if a later assembly listener restores tools", async () => {
+  const adapter = new ScriptAdapter([reasoningResponse()]);
+  const { ctx, agent } = await harness(adapter);
+  ctx.tools.register(defineContentToolFixture({
+    name: "echo",
+    description: "test tool",
+    parameters: {},
+    execute: async () => [{ type: "text", text: "unused" }],
+  }));
+  ctx.on("agent/inbox/claimed", ({ agent: subject, message }) => {
+    if (subject !== agent || message.source.kind !== "plugin") return;
+    agent.ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
+      const assembly = await next();
+      return { ...assembly, tools: agent.ctx.tools.schemas(agent) };
+    }, { prepend: true });
+  });
+  try {
+    await send(ctx, agent);
     assert.equal(adapter.requests.length, 1);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
+    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
+      kind: "aborted",
+      reason: { kind: "hook", reason: "final-response-recovery:tools-present" },
+    });
   } finally {
     await ctx.fiber.dispose();
   }

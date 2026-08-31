@@ -5,13 +5,14 @@ import {
   type LlmCallConfig,
   type ReasoningEffortId,
 } from "@deepseek-ai/dsh-llm";
+import type {} from "@deepseek-ai/dsh-system-prompt";
 import type {} from "@deepseek-ai/dsh-tools";
 import z from "@deepseek-ai/schemastery";
 
 export const name = "final-response-recovery";
-export const inject = ["agents", "llm", "tools"];
+export const inject = ["agents", "llm", "systemPrompt", "tools"];
 
-const RECOVERY_PROMPT = "Return only the concise final answer to the user's request. Do not include reasoning and do not call tools.";
+const RECOVERY_PROMPT = "Using only the existing conversation context and tool results, return the concise final answer to the user's request. Do not redo the task, include reasoning, call tools, or invent missing information. If required information is unavailable, say so clearly.";
 const RECOVERY_SUMMARY = "Recovering a missing final answer";
 const TOOL_CALL_RECOVERY_PROMPT = "Your previous tool call was returned as text and did not run. If the tool is still needed, call it through the native tool interface; otherwise return the final answer. Do not repeat tool-call markup as text.";
 const TOOL_CALL_RECOVERY_SUMMARY = "Recovering a textual tool call";
@@ -124,12 +125,15 @@ function isTextualToolCall(agent: Agent, turn: number): boolean {
   const block = text[0];
   if (block?.type !== "text") return false;
   const value = block.text.trim();
-  return value.startsWith("<tool_call>")
-    && value.endsWith("</tool_call>")
-    && (value.includes("<function=") || value.includes("<|im_start|>function="))
-    && value.includes("<parameter=")
-    && value.includes("</parameter>")
-    && value.includes("</function>")
+  const prefixedStart = value.indexOf("\n<tool_call>");
+  const start = value.startsWith("<tool_call>") ? 0 : prefixedStart < 0 ? -1 : prefixedStart + 1;
+  if (start < 0) return false;
+  const toolCall = value.slice(start);
+  return toolCall.endsWith("</tool_call>")
+    && (toolCall.includes("<function=") || toolCall.includes("<|im_start|>function="))
+    && toolCall.includes("<parameter=")
+    && toolCall.includes("</parameter>")
+    && toolCall.includes("</function>")
     && finishReasonFor(agent, turn, response.data.step) === "stop";
 }
 
@@ -143,15 +147,14 @@ function hasCompletedFinalText(agent: Agent, turn: number): boolean {
 function suppressTools(agent: Agent): () => void {
   const disposers: (() => void)[] = [];
   try {
-    disposers.push(agent.ctx.tools.presentAs("native"));
-    disposers.push(agent.ctx.tools.restrict({ allow: [] }));
+    disposers.push(agent.ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
+      const assembly = await next();
+      return { ...assembly, tools: [] };
+    }, { prepend: true }));
     disposers.push(agent.ctx.tools.guard(() => {
       agent.cancel({ kind: "hook", reason: TOOLS_PRESENT }, { keepInbox: true });
       return "tools are disabled during final response recovery";
     }));
-    if (agent.ctx.tools.schemas(agent).length !== 0) {
-      throw new Error("scoped tools remain visible after applying the empty allow-list");
-    }
     return () => {
       for (const dispose of disposers.reverse()) dispose();
     };
@@ -173,10 +176,6 @@ async function configuredEffort(
     throw new Error(`route ${route.provider}/${route.model} does not advertise reasoning effort ${String(route.reasoningEffort)}`);
   }
   return supported.id;
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -228,7 +227,7 @@ export function apply(ctx: Context, config: Config): void {
     try {
       state.liftTools = suppressTools(agent);
     } catch (error) {
-      ctx.logger.warn(`final-response-recovery: refusing recovery because tools cannot be suppressed: ${formatError(error)}`);
+      ctx.logger.warn(`final-response-recovery: refusing recovery because tools cannot be suppressed: ${String(error)}`);
       agent.cancel({ kind: "hook", reason: TOOLS_PRESENT }, { keepInbox: true });
       finish(agent);
     }
@@ -297,19 +296,12 @@ export function apply(ctx: Context, config: Config): void {
     const route = routes.get(routeKey(header.config.provider, header.config.model));
     if (route === undefined) return;
 
-    let lift: (() => void) | undefined;
     let effort: ReasoningEffortId | undefined;
     try {
-      if (kind === "final") {
-        lift = suppressTools(agent);
-        lift();
-        lift = undefined;
-      }
       effort = await configuredEffort(ctx, route, signal);
       signal.throwIfAborted();
     } catch (error) {
-      lift?.();
-      ctx.logger.warn(`final-response-recovery: skipped: ${formatError(error)}`);
+      ctx.logger.warn(`final-response-recovery: skipped: ${String(error)}`);
       return;
     }
 
@@ -334,6 +326,14 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on("agent/status", ({ agent, status }) => {
     if (status === "idle") finish(agent);
+  });
+
+  ctx.on("session/event", (session, event) => {
+    if (event.type !== "turn/end") return;
+    const agent = ctx.agents.get(session.id);
+    if (agent === undefined) return;
+    const state = states.get(agent);
+    if (state?.phase === "active" && state.turn === event.data.turn) finish(agent);
   });
 
   ctx.effect(() => async () => {
