@@ -5,7 +5,7 @@ import AgentRegistry, { type Agent } from "@deepseek-ai/dsh-agent";
 import AgentLoop from "@deepseek-ai/dsh-agent-loop";
 import LlmRuntime, {
   createUserMessage,
-  CallId,
+  ToolCallId,
   LlmAdapter,
   ReasoningEffortId,
   type GenerateOptions,
@@ -15,6 +15,7 @@ import LlmRuntime, {
 } from "@deepseek-ai/dsh-llm";
 import * as LlmRetry from "@deepseek-ai/dsh-llm-retry";
 import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime, { defineContentToolFixture } from "@deepseek-ai/dsh-tools";
 import { Config, apply, inject, name, type RouteConfig } from "../src/index.ts";
@@ -92,7 +93,7 @@ function errorResponse(code = "TEST"): StreamChunk[] {
 }
 
 function toolCallResponse(): StreamChunk[] {
-  const id = CallId("call-1");
+  const id = ToolCallId("call-1");
   return [
     ...reasoningResponse("stop").slice(0, -2),
     { type: "block-start", index: 1, blockType: "tool-call" },
@@ -118,6 +119,7 @@ async function coreHarness(adapter: ScriptAdapter): Promise<{ ctx: Context; agen
   const ctx = new Context();
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt, { persona: "" });
   await ctx.plugin(ToolRuntime);
   await ctx.plugin(AgentRegistry);
@@ -173,7 +175,7 @@ async function send(ctx: Context, agent: Agent): Promise<void> {
 }
 
 function endKinds(agent: Agent): string[] {
-  return agent.session.events
+  return agent.session.snapshotEvents()
     .filter(event => event.type === "turn/end")
     .map(event => event.type === "turn/end" ? event.data.reason.kind : "");
 }
@@ -202,11 +204,11 @@ test("recovers max-tokens into one tool-free completed turn", async () => {
     assert.equal(toolRuns, 0);
     assert.equal(agent.ctx.tools.schemas(agent).length, 1);
     assert.deepEqual(endKinds(agent), ["max-tokens", "completed"]);
-    assert.equal(agent.session.events.findLast(event => event.type === "turn/end")?.data.reason.kind, "completed");
-    assert.equal(agent.session.events.filter(event => event.type === "assistant/message"
+    assert.equal(agent.session.snapshotEvents().findLast(event => event.type === "turn/end")?.data.reason.kind, "completed");
+    assert.equal(agent.session.snapshotEvents().filter(event => event.type === "assistant/message"
       && event.data.usage !== undefined).length, 2);
 
-    const prompt = agent.session.events.find(event => event.type === "user/message"
+    const prompt = agent.session.snapshotEvents().find(event => event.type === "user/message"
       && event.data.source.kind === "plugin");
     assert.equal(prompt?.type === "user/message" ? prompt.data.source.kind : undefined, "plugin");
     assert.equal(prompt?.type === "user/message" && prompt.data.source.kind === "plugin"
@@ -217,7 +219,7 @@ test("recovers max-tokens into one tool-free completed turn", async () => {
       : undefined, PROMPT);
     assert.equal(adapter.requests[1]?.messages.some(message => message.role === "assistant"
       && message.content.some(block => block.type === "reasoning")), true);
-    const headers = agent.session.events.filter(event => event.type === "request/header");
+    const headers = agent.session.snapshotEvents().filter(event => event.type === "request/header");
     assert.equal(headers.length, 2);
     assert.equal(headers[1]?.type === "request/header" ? headers[1].data.header.tools : undefined, undefined);
     assert.equal(headers[1]?.type === "request/header"
@@ -268,7 +270,7 @@ test("recovers again after a queued turn bypasses idle", async () => {
       ["echo"],
       [],
     ]);
-    assert.equal(agent.session.events.filter(event => event.type === "user/message"
+    assert.equal(agent.session.snapshotEvents().filter(event => event.type === "user/message"
       && event.data.source.kind === "plugin").length, 2);
   } finally {
     await result.ctx.fiber.dispose();
@@ -299,7 +301,7 @@ test("recovers a malformed Qwen tool call through native tools once", async () =
     assert.equal(adapter.requests[2]?.tools?.some(tool => tool.name === "echo"), true);
     assert.equal(toolRuns, 1);
     assert.deepEqual(endKinds(agent), ["completed", "completed"]);
-    const notice = agent.session.events.find(event => event.type === "user/message"
+    const notice = agent.session.snapshotEvents().find(event => event.type === "user/message"
       && event.data.source.kind === "plugin"
       && event.data.source.plugin === name);
     assert.equal(notice?.type === "user/message" && notice.data.content[0]?.type === "text"
@@ -332,7 +334,7 @@ test("rejects a max-tokens recovery even when it contains text", async () => {
     await send(ctx, agent);
     assert.equal(adapter.requests.length, 2);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "hook", reason: "final-response-recovery:incomplete-response" },
@@ -371,7 +373,7 @@ test("keeps tools suppressed and rejects a later hook's extra recovery step", as
     assert.deepEqual(adapter.requests.map(request => request.tools?.map(tool => tool.name) ?? []), [["echo"], []]);
     assert.equal(toolRuns, 0);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "hook", reason: "final-response-recovery:extra-request" },
@@ -413,8 +415,8 @@ test("does not recover a reasoning response that invokes a tool", async () => {
   try {
     await send(ctx, agent);
     assert.equal(adapter.requests.length, 2);
-    assert.equal(agent.session.events.some(event => event.type === "tool/call"), true);
-    assert.equal(agent.session.events.some(event => event.type === "user/message"
+    assert.equal(agent.session.snapshotEvents().some(event => event.type === "tool/call"), true);
+    assert.equal(agent.session.snapshotEvents().some(event => event.type === "user/message"
       && event.data.source.kind === "plugin"), false);
   } finally {
     await ctx.fiber.dispose();
@@ -496,7 +498,7 @@ test("blocks an hallucinated agent-scoped tool during recovery", async () => {
     assert.deepEqual(adapter.requests[1]?.tools ?? [], []);
     assert.equal(toolRuns, 0);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "hook", reason: "final-response-recovery:tools-present" },
@@ -513,7 +515,7 @@ test("allows only one recovery attempt", async () => {
     await send(ctx, agent);
     assert.equal(adapter.requests.length, 2);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "hook", reason: "final-response-recovery:incomplete-response" },
@@ -545,7 +547,7 @@ test("prevents the official retry plugin from making a third request", async () 
     await send(ctx, agent);
     assert.equal(adapter.requests.length, 2);
     assert.deepEqual(endKinds(agent), ["max-tokens", "error"]);
-    assert.equal(agent.session.events.some(event => event.type === "llm/retry"), false);
+    assert.equal(agent.session.snapshotEvents().some(event => event.type === "llm/retry"), false);
   } finally {
     await recovery.dispose();
     await ctx.fiber.dispose();
@@ -562,7 +564,7 @@ test("preserves an explicit user cancellation during recovery", async () => {
   await idle;
   try {
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "user" },
@@ -589,7 +591,7 @@ test("removes a queued recovery when cancellation wins before it is claimed", as
     agent.followup(createUserMessage({ content: [{ type: "text", text: "later" }], source: { kind: "user" } }));
     await idle;
     assert.equal(adapter.requests.length, 2);
-    assert.equal(agent.session.events.filter(event => event.type === "user/message"
+    assert.equal(agent.session.snapshotEvents().filter(event => event.type === "user/message"
       && event.data.source.kind === "plugin").length, 0);
   } finally {
     await ctx.fiber.dispose();
@@ -610,7 +612,7 @@ test("does not overtake an already queued follow-up", async () => {
   try {
     await send(harnessResult.ctx, agent);
     assert.equal(adapter.requests.length, 2);
-    const pluginPrompts = agent.session.events.filter(event => event.type === "user/message"
+    const pluginPrompts = agent.session.snapshotEvents().filter(event => event.type === "user/message"
       && event.data.source.kind === "plugin");
     assert.equal(pluginPrompts.length, 0);
   } finally {
@@ -635,7 +637,7 @@ test("restores one durable queued attempt without duplicating it", async () => {
     agent.followup(createUserMessage({ content: [{ type: "text", text: "later intent" }], source: { kind: "user" } }));
     await idle;
     assert.equal(adapter.requests.length, 3);
-    assert.equal(agent.session.events.filter(event => event.type === "user/message"
+    assert.equal(agent.session.snapshotEvents().filter(event => event.type === "user/message"
       && event.data.source.kind === "plugin").length, 1);
     assert.deepEqual(endKinds(agent), ["completed", "completed", "completed"]);
   } finally {
@@ -745,7 +747,7 @@ test("fails closed if a later assembly listener restores tools", async () => {
     await send(ctx, agent);
     assert.equal(adapter.requests.length, 1);
     assert.deepEqual(endKinds(agent), ["max-tokens", "aborted"]);
-    const last = agent.session.events.findLast(event => event.type === "turn/end");
+    const last = agent.session.snapshotEvents().findLast(event => event.type === "turn/end");
     assert.deepEqual(last?.type === "turn/end" ? last.data.reason : undefined, {
       kind: "aborted",
       reason: { kind: "hook", reason: "final-response-recovery:tools-present" },

@@ -87,7 +87,7 @@ function isRecoveryMessage(message: RecoveryMessage): boolean {
 }
 
 function responseFor(agent: Agent, turn: number) {
-  return agent.session.events.findLast(event =>
+  return agent.session.snapshotEvents().findLast(event =>
     event.type === "assistant/message"
     && event.data.turn === turn
     && event.data.interrupted !== true,
@@ -95,7 +95,7 @@ function responseFor(agent: Agent, turn: number) {
 }
 
 function finishReasonFor(agent: Agent, turn: number, step: number) {
-  const finish = agent.session.events.findLast(event =>
+  const finish = agent.session.snapshotEvents().findLast(event =>
     event.type === "assistant/chunk"
     && event.data.turn === turn
     && event.data.step === step

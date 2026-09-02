@@ -7,10 +7,11 @@ const source = process.env.DSH_SOURCE;
 if (!source) throw new Error("DSH_SOURCE must point to a built DeepSeek Harness checkout");
 const load = path => import(pathToFileURL(join(source, path, "lib/index.js")).href);
 
-const [cordis, llm, session, systemPrompt, tools, agents, agentLoop] = await Promise.all([
+const [cordis, llm, session, sessionProjection, systemPrompt, tools, agents, agentLoop] = await Promise.all([
   load("vendor/cordis"),
   load("packages/llm/llm"),
   load("packages/core/session"),
+  load("packages/session/session-projection"),
   load("packages/core/system-prompt"),
   load("packages/core/tools"),
   load("packages/core/agent"),
@@ -44,6 +45,7 @@ const ctx = new cordis.Context();
 const adapter = new Adapter();
 await ctx.plugin(llm.default);
 await ctx.plugin(session.default);
+await ctx.plugin(sessionProjection.default);
 await ctx.plugin(systemPrompt.default, { persona: "" });
 await ctx.plugin(tools.default);
 await ctx.plugin(agents.default);
@@ -66,11 +68,11 @@ agent.followup(llm.createUserMessage({ content: [{ type: "text", text: "answer" 
 await idle;
 
 assert.deepEqual(
-  agent.session.events.filter(event => event.type === "turn/end").map(event => event.data.reason.kind),
+  agent.session.snapshotEvents().filter(event => event.type === "turn/end").map(event => event.data.reason.kind),
   ["max-tokens", "completed"],
 );
 assert.equal(adapter.requests.length, 2);
 assert.deepEqual(adapter.requests[1].tools ?? [], []);
-assert.equal(agent.session.events.findLast(event => event.type === "assistant/message")
+assert.equal(agent.session.snapshotEvents().findLast(event => event.type === "assistant/message")
   .data.message.content.some(block => block.type === "text" && block.text === "Recovered answer"), true);
 await ctx.fiber.dispose();
